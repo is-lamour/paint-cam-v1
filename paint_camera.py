@@ -21,11 +21,12 @@ jspaint.app (браузерный клон MS Paint), с панелью упра
     - Закрытие окна — корректно закрывает камеру и браузер
 """
 
+import os
 import threading
 import time
 import colorsys
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, filedialog
 
 import cv2
 import numpy as np
@@ -37,6 +38,10 @@ from selenium.webdriver.support import expected_conditions as EC
 TOOL_PENCIL = "pencil"
 TOOL_BRUSH = "brush"
 TOOL_SPRAY = "spray"
+
+SOURCE_CAMERA = "camera"
+SOURCE_PHOTO = "photo"
+SOURCE_VIDEO = "video"
 
 # Пресеты качества: чем выше номер, тем детальнее и МЕДЛЕННЕЕ.
 # scale     - во сколько раз уменьшаем кадр перед обработкой (главный рычаг скорости)
@@ -165,6 +170,57 @@ def generate_live_strokes(tool, small_rgb, width, preset, pencil_color_mode="bw"
     return strokes_spray_fast(small_rgb, width, preset["cols"], preset["density"])
 
 
+# ---------- рендер тех же штрихов в OpenCV (для экспорта в файл) ----------
+# Зеркалит __drawStrokesToCtx из JS, чтобы сохранённый PNG/MP4 совпадал
+# с тем, что видно вживую в jsPaint.
+
+def _hex_to_bgr(hex_color):
+    hex_color = hex_color.lstrip("#")
+    r, g, b = int(hex_color[0:2], 16), int(hex_color[2:4], 16), int(hex_color[4:6], 16)
+    return (b, g, r)
+
+
+def draw_strokes_cv(canvas_bgr, strokes):
+    for s in strokes:
+        color = _hex_to_bgr(s["color"])
+        if s["type"] == "line":
+            pts = np.array(s["points"], dtype=np.int32)
+            if len(pts) >= 2:
+                cv2.polylines(canvas_bgr, [pts], False, color, max(1, int(s["w"])), cv2.LINE_AA)
+        else:
+            cv2.circle(canvas_bgr, (int(s["x"]), int(s["y"])), max(1, int(s["r"])), color, -1, cv2.LINE_AA)
+
+
+def make_output_path(src_path, ext):
+    base, _ = os.path.splitext(src_path)
+    candidate = f"{base}_paint{ext}"
+    if not os.path.exists(candidate):
+        return candidate
+    return f"{base}_paint_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+
+
+def process_frame_to_canvas(frame_bgr, tool, width, quality, pencil_color_mode, out_w, out_h):
+    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    preset = QUALITY_PRESETS[quality]
+    work_w = max(60, out_w // preset["scale"])
+    work_h = max(45, out_h // preset["scale"])
+    small = cv2.resize(frame_rgb, (work_w, work_h), interpolation=cv2.INTER_LINEAR)
+
+    strokes = generate_live_strokes(tool, small, width, preset, pencil_color_mode)
+
+    scale = out_w / work_w
+    for s in strokes:
+        if s["type"] == "line":
+            s["points"] = [[int(px * scale), int(py * scale)] for px, py in s["points"]]
+        else:
+            s["x"] = int(s["x"] * scale)
+            s["y"] = int(s["y"] * scale)
+
+    canvas = np.full((out_h, out_w, 3), 255, np.uint8)
+    draw_strokes_cv(canvas, strokes)
+    return canvas, len(strokes)
+
+
 # ---------- JS ----------
 
 DEFINE_LIVE_DRAW_JS = """
@@ -273,12 +329,19 @@ class SharedState:
         self.quality = 5
         self.fps = 6
         self.pencil_color_mode = "bw"  # "bw" или "color"
+        self.source = SOURCE_CAMERA
+        self.source_path = None
+        self.output_path = None  # если задано ("Сохранить как...") - пишем сюда, иначе автопуть
         self.clear_requested = False
         self.stop_flag = threading.Event()
         self.running = False
 
 
-def camera_paint_worker(state: SharedState, status_cb):
+# ---------- камера: как раньше, живой поток рисуется прямо в jsPaint ----------
+
+def camera_paint_worker(state: SharedState, status_cb, done_cb=None):
+    driver = None
+    cap = None
     try:
         status_cb("Открываю браузер (jspaint.app)...")
         driver = webdriver.Chrome()
@@ -291,7 +354,6 @@ def camera_paint_worker(state: SharedState, status_cb):
         size = driver.execute_script(GET_CANVAS_SIZE_JS)
         if not size:
             status_cb("Ошибка: не найден холст Paint.")
-            driver.quit()
             return
         canvas_w, canvas_h = size
         status_cb(f"Холст: {canvas_w}x{canvas_h}. Открываю камеру...")
@@ -299,7 +361,6 @@ def camera_paint_worker(state: SharedState, status_cb):
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
             status_cb("Ошибка: не удалось открыть камеру.")
-            driver.quit()
             return
 
         status_cb("Рисую с камеры вживую...")
@@ -313,12 +374,12 @@ def camera_paint_worker(state: SharedState, status_cb):
             if not ok:
                 continue
             frame = cv2.flip(frame, 1)
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
             preset = QUALITY_PRESETS[state.quality]
             work_w = max(60, canvas_w // preset["scale"])
             work_h = max(45, canvas_h // preset["scale"])
-            small = cv2.resize(frame, (work_w, work_h), interpolation=cv2.INTER_LINEAR)
+            small = cv2.resize(frame_rgb, (work_w, work_h), interpolation=cv2.INTER_LINEAR)
 
             strokes = generate_live_strokes(state.tool, small, state.width, preset, state.pencil_color_mode)
 
@@ -339,11 +400,119 @@ def camera_paint_worker(state: SharedState, status_cb):
             actual_fps = 1.0 / max(1e-6, time.time() - t0)
             status_cb(f"FPS: {actual_fps:.1f} | штрихов: {len(strokes)} | инструмент: {state.tool}")
 
-        cap.release()
-        driver.quit()
         status_cb("Остановлено.")
     except Exception as e:
         status_cb(f"Ошибка: {e}")
+    finally:
+        if cap is not None:
+            cap.release()
+        if driver is not None:
+            driver.quit()
+        if done_cb:
+            done_cb()
+
+
+# ---------- фото/видео: без браузера, результат сразу пишется в файл ----------
+
+def export_photo_worker(state: SharedState, status_cb, preview_cb=None, result_cb=None, done_cb=None):
+    try:
+        path = state.source_path
+        img = cv2.imread(path)
+        if img is None:
+            status_cb(f"Ошибка: не удалось открыть фото: {path}")
+            return
+        h, w = img.shape[:2]
+        out_path = state.output_path or make_output_path(path, ".png")
+        if result_cb:
+            result_cb(out_path)
+
+        status_cb(f"Обрабатываю фото... -> {out_path}")
+        last_save = 0.0
+        canvas = None
+        while not state.stop_flag.is_set():
+            t0 = time.time()
+            canvas, n = process_frame_to_canvas(img, state.tool, state.width, state.quality,
+                                                 state.pencil_color_mode, w, h)
+            if preview_cb:
+                preview_cb(canvas)
+
+            now = time.time()
+            if now - last_save > 1.0:  # не долбим диск на каждый кадр статичного фото
+                cv2.imwrite(out_path, canvas)
+                last_save = now
+                status_cb(f"Штрихов: {n} | сохраняю в: {out_path}")
+
+            elapsed = time.time() - t0
+            target_dt = 1.0 / max(1, state.fps)
+            if elapsed < target_dt:
+                time.sleep(target_dt - elapsed)
+
+        if canvas is not None:
+            cv2.imwrite(out_path, canvas)
+        status_cb(f"Готово! Фото сохранено: {out_path}")
+    except Exception as e:
+        status_cb(f"Ошибка: {e}")
+    finally:
+        if done_cb:
+            done_cb()
+
+
+def export_video_worker(state: SharedState, status_cb, preview_cb=None, result_cb=None, done_cb=None):
+    cap = None
+    writer = None
+    try:
+        path = state.source_path
+        cap = cv2.VideoCapture(path)
+        if not cap.isOpened():
+            status_cb(f"Ошибка: не удалось открыть видео: {path}")
+            return
+
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        out_fps = max(1, state.fps)
+        out_path = state.output_path or make_output_path(path, ".mp4")
+        if result_cb:
+            result_cb(out_path)
+        writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), out_fps, (w, h))
+
+        # целевой FPS ниже исходного -> пропускаем кадры, чтобы обработка не
+        # занимала вечность и длительность ролика осталась примерно верной
+        skip = max(1, round(src_fps / out_fps))
+
+        status_cb("Обрабатываю видео...")
+        idx_in = 0
+        idx_out = 0
+        while not state.stop_flag.is_set():
+            ok, frame = cap.read()
+            if not ok:
+                break  # конец файла
+            if idx_in % skip != 0:
+                idx_in += 1
+                continue
+
+            canvas, n = process_frame_to_canvas(frame, state.tool, state.width, state.quality,
+                                                 state.pencil_color_mode, w, h)
+            writer.write(canvas)
+            if preview_cb and idx_out % 2 == 0:
+                preview_cb(canvas)
+
+            idx_in += 1
+            idx_out += 1
+            progress = f"{idx_in}/{total}" if total else str(idx_in)
+            status_cb(f"Кадр {progress} | записано {idx_out} | штрихов: {n} | -> {out_path}")
+
+        status_cb(f"Готово! Видео сохранено: {out_path} ({idx_out} кадров)")
+    except Exception as e:
+        status_cb(f"Ошибка: {e}")
+    finally:
+        if writer is not None:
+            writer.release()
+        if cap is not None:
+            cap.release()
+        if done_cb:
+            done_cb()
 
 
 # ---------- GUI панель управления ----------
@@ -358,41 +527,72 @@ class ControlPanel:
         frm = tk.Frame(root, padx=10, pady=10)
         frm.pack()
 
-        tk.Label(frm, text="Инструмент:").grid(row=0, column=0, sticky="w")
+        tk.Label(frm, text="Источник:").grid(row=0, column=0, sticky="w")
+        self.source_var = tk.StringVar(value=SOURCE_CAMERA)
+        for i, (val, label) in enumerate([(SOURCE_CAMERA, "Камера"), (SOURCE_PHOTO, "Фото"), (SOURCE_VIDEO, "Видео")]):
+            tk.Radiobutton(frm, text=label, variable=self.source_var, value=val,
+                           command=self.on_source_change).grid(row=0, column=1 + i, sticky="w")
+
+        self.browse_btn = tk.Button(frm, text="Обзор...", command=self.on_browse, width=10, state=tk.DISABLED)
+        self.browse_btn.grid(row=0, column=4, sticky="w", padx=(8, 0))
+
+        self.file_label_var = tk.StringVar(value="")
+        tk.Label(frm, textvariable=self.file_label_var, fg="#555", anchor="w")\
+            .grid(row=1, column=0, columnspan=4, sticky="w")
+
+        self.save_as_btn = tk.Button(frm, text="Сохранить как...", command=self.on_save_as,
+                                      width=15, state=tk.DISABLED)
+        self.save_as_btn.grid(row=1, column=4, sticky="w", padx=(8, 0))
+
+        self.output_path_var = tk.StringVar(value="")
+        tk.Label(frm, textvariable=self.output_path_var, fg="#1a7f37", anchor="w", wraplength=760, justify="left")\
+            .grid(row=2, column=0, columnspan=5, sticky="w")
+
+        self.preview_w, self.preview_h = 640, 360
+        self.preview_canvas = tk.Canvas(frm, width=self.preview_w, height=self.preview_h,
+                                         bg="#dddddd", highlightthickness=1, highlightbackground="#aaaaaa")
+        self.preview_canvas.grid(row=3, column=0, columnspan=5, pady=(6, 6))
+        self.preview_placeholder = self.preview_canvas.create_text(
+            self.preview_w // 2, self.preview_h // 2,
+            text="Превью появится после «Старт» (для фото/видео)", fill="#777"
+        )
+        self.preview_photo = None  # держим ссылку на tk.PhotoImage, иначе Tk соберёт мусор
+
+        tk.Label(frm, text="Инструмент:").grid(row=4, column=0, sticky="w", pady=(8, 0))
         self.tool_var = tk.StringVar(value=TOOL_PENCIL)
         for i, (val, label) in enumerate([(TOOL_PENCIL, "Карандаш"), (TOOL_BRUSH, "Кисть"), (TOOL_SPRAY, "Спрей")]):
             tk.Radiobutton(frm, text=label, variable=self.tool_var, value=val,
-                           command=self.on_change).grid(row=0, column=1 + i, sticky="w")
+                           command=self.on_change).grid(row=4, column=1 + i, sticky="w", pady=(8, 0))
 
-        tk.Label(frm, text="Карандаш:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        tk.Label(frm, text="Карандаш:").grid(row=5, column=0, sticky="w", pady=(4, 0))
         self.pencil_color_var = tk.StringVar(value="bw")
         tk.Radiobutton(frm, text="Ч/Б", variable=self.pencil_color_var, value="bw",
-                       command=self.on_change).grid(row=1, column=1, sticky="w", pady=(4, 0))
+                       command=self.on_change).grid(row=5, column=1, sticky="w", pady=(4, 0))
         tk.Radiobutton(frm, text="Разноцветный", variable=self.pencil_color_var, value="vivid",
-                       command=self.on_change).grid(row=1, column=2, sticky="w", pady=(4, 0))
+                       command=self.on_change).grid(row=5, column=2, sticky="w", pady=(4, 0))
         tk.Radiobutton(frm, text="Цветной (реальные цвета)", variable=self.pencil_color_var, value="real",
-                       command=self.on_change).grid(row=1, column=3, sticky="w", pady=(4, 0))
+                       command=self.on_change).grid(row=5, column=3, sticky="w", pady=(4, 0))
 
-        tk.Label(frm, text="Толщина:").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        tk.Label(frm, text="Толщина:").grid(row=6, column=0, sticky="w", pady=(8, 0))
         self.width_scale = tk.Scale(frm, from_=1, to=30, orient=tk.HORIZONTAL, length=220,
                                      command=lambda v: self.on_change())
         self.width_scale.set(6)
-        self.width_scale.grid(row=2, column=1, columnspan=3, sticky="w", pady=(8, 0))
+        self.width_scale.grid(row=6, column=1, columnspan=3, sticky="w", pady=(8, 0))
 
-        tk.Label(frm, text="Качество (1 быстро — 10 детально):").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        tk.Label(frm, text="Качество (1 быстро — 10 детально):").grid(row=7, column=0, sticky="w", pady=(8, 0))
         self.quality_scale = tk.Scale(frm, from_=1, to=10, orient=tk.HORIZONTAL, length=220,
                                        command=lambda v: self.on_change())
         self.quality_scale.set(5)
-        self.quality_scale.grid(row=3, column=1, columnspan=3, sticky="w", pady=(8, 0))
+        self.quality_scale.grid(row=7, column=1, columnspan=3, sticky="w", pady=(8, 0))
 
-        tk.Label(frm, text="Целевой FPS:").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        tk.Label(frm, text="Целевой FPS:").grid(row=8, column=0, sticky="w", pady=(8, 0))
         self.fps_scale = tk.Scale(frm, from_=1, to=30, orient=tk.HORIZONTAL, length=220,
                                    command=lambda v: self.on_change())
         self.fps_scale.set(6)
-        self.fps_scale.grid(row=4, column=1, columnspan=3, sticky="w", pady=(8, 0))
+        self.fps_scale.grid(row=8, column=1, columnspan=3, sticky="w", pady=(8, 0))
 
         btns = tk.Frame(frm)
-        btns.grid(row=5, column=0, columnspan=4, pady=(12, 0))
+        btns.grid(row=9, column=0, columnspan=5, pady=(12, 0))
         self.start_btn = tk.Button(btns, text="▶ Старт", command=self.on_start, width=12)
         self.start_btn.pack(side=tk.LEFT, padx=4)
         self.stop_btn = tk.Button(btns, text="⏸ Стоп", command=self.on_stop, width=12, state=tk.DISABLED)
@@ -413,21 +613,116 @@ class ControlPanel:
         self.state.width = self.width_scale.get()
         self.state.quality = self.quality_scale.get()
         self.state.fps = self.fps_scale.get()
+        self.state.source = self.source_var.get()
+
+    def on_source_change(self):
+        source = self.source_var.get()
+        self.browse_btn.config(state=tk.NORMAL if source != SOURCE_CAMERA else tk.DISABLED)
+        self.save_as_btn.config(state=tk.NORMAL if source != SOURCE_CAMERA else tk.DISABLED)
+        if source == SOURCE_CAMERA:
+            self.state.source_path = None
+            self.file_label_var.set("")
+        self.state.output_path = None
+        self.output_path_var.set("")
+        self.on_change()
+
+    def on_browse(self):
+        source = self.source_var.get()
+        if source == SOURCE_PHOTO:
+            path = filedialog.askopenfilename(
+                title="Выберите фото",
+                filetypes=[("Изображения", "*.jpg *.jpeg *.png *.bmp *.webp"), ("Все файлы", "*.*")],
+            )
+        else:
+            path = filedialog.askopenfilename(
+                title="Выберите видео",
+                filetypes=[("Видео", "*.mp4 *.avi *.mov *.mkv *.webm"), ("Все файлы", "*.*")],
+            )
+        if path:
+            self.state.source_path = path
+            self.file_label_var.set(os.path.basename(path))
+            # новый исходник - старый выбранный путь сохранения больше не подходит
+            self.state.output_path = None
+            self.output_path_var.set("")
+
+    def on_save_as(self):
+        source = self.source_var.get()
+        if source == SOURCE_PHOTO:
+            default = make_output_path(self.state.source_path, ".png") if self.state.source_path else "result.png"
+            path = filedialog.asksaveasfilename(
+                title="Сохранить фото как...",
+                defaultextension=".png",
+                initialfile=os.path.basename(default),
+                filetypes=[("PNG", "*.png"), ("Все файлы", "*.*")],
+            )
+        else:
+            default = make_output_path(self.state.source_path, ".mp4") if self.state.source_path else "result.mp4"
+            path = filedialog.asksaveasfilename(
+                title="Сохранить видео как...",
+                defaultextension=".mp4",
+                initialfile=os.path.basename(default),
+                filetypes=[("MP4", "*.mp4"), ("Все файлы", "*.*")],
+            )
+        if path:
+            self.state.output_path = path
+            self.output_path_var.set(f"Сохранится в: {path}")
 
     def set_status(self, text):
         self.root.after(0, lambda: self.status_var.set(text))
+
+    def set_result(self, path):
+        self.root.after(0, lambda: self.output_path_var.set(f"Сохраняется в: {path}"))
+
+    def set_preview(self, canvas_bgr):
+        # с фонового потока - только планируем обновление в главном
+        self.root.after(0, lambda: self._update_preview(canvas_bgr))
+
+    def _update_preview(self, canvas_bgr):
+        h, w = canvas_bgr.shape[:2]
+        # вписываем в фиксированный холст без обрезки и без "усыхания" виджета
+        scale = min(self.preview_w / w, self.preview_h / h)
+        new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+        resized = cv2.resize(canvas_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", resized)
+        if not ok:
+            return
+        img = tk.PhotoImage(data=buf.tobytes())
+        self.preview_canvas.delete("all")
+        x = (self.preview_w - new_w) // 2
+        y = (self.preview_h - new_h) // 2
+        self.preview_canvas.create_image(x, y, anchor="nw", image=img)
+        self.preview_photo = img  # держим ссылку, иначе Tk соберёт мусор
 
     def on_start(self):
         if self.worker_thread and self.worker_thread.is_alive():
             return
         self.on_change()
+        if self.state.source in (SOURCE_PHOTO, SOURCE_VIDEO) and not self.state.source_path:
+            self.status_var.set("Сначала выберите файл (кнопка «Обзор...»).")
+            return
         self.state.stop_flag.clear()
-        self.worker_thread = threading.Thread(
-            target=camera_paint_worker, args=(self.state, self.set_status), daemon=True
-        )
+        if self.state.source == SOURCE_CAMERA:
+            worker = camera_paint_worker
+            args = (self.state, self.set_status, self.on_worker_done)
+        elif self.state.source == SOURCE_PHOTO:
+            worker = export_photo_worker
+            args = (self.state, self.set_status, self.set_preview, self.set_result, self.on_worker_done)
+        else:
+            worker = export_video_worker
+            args = (self.state, self.set_status, self.set_preview, self.set_result, self.on_worker_done)
+        self.worker_thread = threading.Thread(target=worker, args=args, daemon=True)
         self.worker_thread.start()
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
+
+    def on_worker_done(self):
+        # видео может завершиться само (конец файла) без нажатия "Стоп" -
+        # кнопки нужно вернуть в исходное состояние из любого потока
+        self.root.after(0, self._reset_buttons)
+
+    def _reset_buttons(self):
+        self.start_btn.config(state=tk.NORMAL)
+        self.stop_btn.config(state=tk.DISABLED)
 
     def on_stop(self):
         self.state.stop_flag.set()
